@@ -1,0 +1,157 @@
+###############################################################################
+# Kubernetes-side configuration: namespaces, RBAC, network policy, storage
+#
+# Needs a network path to the PRIVATE API endpoint (see versions.tf).
+###############################################################################
+
+locals {
+  namespaces = toset(["dev", "staging", "prod"])
+}
+
+# ----------------------------- Namespaces + Pod Security Admission -----------
+resource "kubernetes_namespace_v1" "this" {
+  for_each = local.namespaces
+
+  metadata {
+    name = each.key
+
+    labels = {
+      "ent/environment"                    = each.key
+      "pod-security.kubernetes.io/enforce" = "baseline"
+      "pod-security.kubernetes.io/warn"    = "restricted"
+      "pod-security.kubernetes.io/audit"   = "restricted"
+    }
+  }
+
+  depends_on = [aws_eks_access_policy_association.terraform]
+}
+
+# ----------------------------- Cluster-wide read RBAC ------------------------
+# Namespace-scoped access policies do not let a user list nodes / namespaces /
+# PVs, so kubectl feels broken. This ClusterRole fills that gap and is bound to
+# the Kubernetes groups set on the access entries.
+resource "kubernetes_cluster_role_v1" "cluster_read" {
+  metadata {
+    name = "ent-cluster-read"
+  }
+
+  rule {
+    api_groups = [""]
+    resources  = ["namespaces", "nodes", "persistentvolumes"]
+    verbs      = ["get", "list", "watch"]
+  }
+
+  rule {
+    api_groups = ["storage.k8s.io"]
+    resources  = ["storageclasses"]
+    verbs      = ["get", "list", "watch"]
+  }
+
+  rule {
+    api_groups = ["metrics.k8s.io"]
+    resources  = ["nodes", "pods"]
+    verbs      = ["get", "list"]
+  }
+
+  depends_on = [aws_eks_access_policy_association.terraform]
+}
+
+resource "kubernetes_cluster_role_binding_v1" "cluster_read" {
+  metadata {
+    name = "ent-cluster-read"
+  }
+
+  role_ref {
+    api_group = "rbac.authorization.k8s.io"
+    kind      = "ClusterRole"
+    name      = kubernetes_cluster_role_v1.cluster_read.metadata[0].name
+  }
+
+  subject {
+    api_group = "rbac.authorization.k8s.io"
+    kind      = "Group"
+    name      = "ent-developers"
+  }
+
+  subject {
+    api_group = "rbac.authorization.k8s.io"
+    kind      = "Group"
+    name      = "ent-readonly"
+  }
+}
+
+# ----------------------------- Default-deny network policies -----------------
+# Enforced by the VPC CNI (enableNetworkPolicy in addons.tf).
+# Every namespace starts closed: no ingress, no egress except DNS.
+# Application teams add their own allow policies on top.
+resource "kubernetes_network_policy_v1" "default_deny" {
+  for_each = local.namespaces
+
+  metadata {
+    name      = "default-deny-all"
+    namespace = kubernetes_namespace_v1.this[each.key].metadata[0].name
+  }
+
+  spec {
+    pod_selector {}
+    policy_types = ["Ingress", "Egress"]
+  }
+}
+
+resource "kubernetes_network_policy_v1" "allow_dns" {
+  for_each = local.namespaces
+
+  metadata {
+    name      = "allow-dns-egress"
+    namespace = kubernetes_namespace_v1.this[each.key].metadata[0].name
+  }
+
+  spec {
+    pod_selector {}
+    policy_types = ["Egress"]
+
+    egress {
+      to {
+        namespace_selector {
+          match_labels = {
+            "kubernetes.io/metadata.name" = "kube-system"
+          }
+        }
+        pod_selector {
+          match_labels = {
+            "k8s-app" = "kube-dns"
+          }
+        }
+      }
+
+      ports {
+        port     = "53"
+        protocol = "UDP"
+      }
+      ports {
+        port     = "53"
+        protocol = "TCP"
+      }
+    }
+  }
+}
+
+# ----------------------------- Storage ---------------------------------------
+resource "kubernetes_storage_class_v1" "gp3" {
+  metadata {
+    name = "gp3-encrypted"
+  }
+
+  storage_provisioner    = "ebs.csi.aws.com"
+  reclaim_policy         = "Delete"
+  volume_binding_mode    = "WaitForFirstConsumer" # volume is created in the AZ the pod lands in
+  allow_volume_expansion = true
+
+  parameters = {
+    type      = "gp3"
+    encrypted = "true"
+    fsType    = "ext4"
+  }
+
+  depends_on = [aws_eks_addon.ebs_csi]
+}
